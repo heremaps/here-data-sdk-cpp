@@ -194,6 +194,11 @@ void LoopbackHttpServer::ServeLoop() {
 #else
   const SocketHandle listen_socket = listen_socket_;
 #endif
+#ifdef MSG_NOSIGNAL
+  constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+  constexpr int kSendFlags = 0;
+#endif
 
   while (running_.load()) {
     const SocketHandle client_socket =
@@ -201,6 +206,16 @@ void LoopbackHttpServer::ServeLoop() {
     if (!IsValidSocket(client_socket)) {
       continue;
     }
+
+#ifdef SO_NOSIGPIPE
+    int no_sigpipe = 1;
+    if (::setsockopt(client_socket, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
+                     sizeof(no_sigpipe)) != 0) {
+      ADD_FAILURE() << "Failed to disable SIGPIPE on loopback client socket";
+      CloseSocket(client_socket);
+      continue;
+    }
+#endif
 
     std::string request;
     char request_buffer[1024];
@@ -231,7 +246,7 @@ void LoopbackHttpServer::ServeLoop() {
       const std::size_t chunk_size =
           std::min<std::size_t>(response.size() - written, 16 * 1024);
       const int sent = ::send(client_socket, response.data() + written,
-                              static_cast<int>(chunk_size), 0);
+                              static_cast<int>(chunk_size), kSendFlags);
       if (sent <= 0) {
         break;
       }
