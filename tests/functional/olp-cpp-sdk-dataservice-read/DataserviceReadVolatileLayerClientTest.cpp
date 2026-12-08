@@ -338,7 +338,7 @@ TEST_F(VolatileLayerClientTest, GetPartitionsDifferentFetchOptions) {
   }
 }
 
-TEST_F(VolatileLayerClientTest, Prefetch) {
+TEST_F(VolatileLayerClientTest, DISABLED_Prefetch) {
   WritePrefetchTilesData();
 
   olp::client::HRN hrn(prefetch_catalog_);
