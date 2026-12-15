@@ -73,6 +73,7 @@ set(OLP_CPP_SDK_CORE_TESTS_SOURCES
     ./http/NetworkSettingsTest.cpp
     ./http/LoopbackHttpServer.cpp
     ./http/LoopbackHttpServer.h
+    ./http/HarCaptureAdapterTest.cpp
     ./http/NetworkTest.cpp
     ./http/NetworkUtils.cpp
 

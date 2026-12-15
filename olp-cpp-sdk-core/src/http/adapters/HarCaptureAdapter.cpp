@@ -179,7 +179,9 @@ class HarCaptureAdapter::HarCaptureAdapterImpl final : public Network {
     const auto response_headers = std::make_shared<Headers>();
 
     auto header_callback_proxy = [=](std::string key, std::string value) {
-      header_callback(key, value);
+      if (header_callback) {
+        header_callback(key, value);
+      }
       response_headers->emplace_back(std::move(key), std::move(value));
     };
 
