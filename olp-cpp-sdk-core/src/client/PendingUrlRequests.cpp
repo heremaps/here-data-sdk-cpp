@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2024 HERE Europe B.V.
+ * Copyright (C) 2020-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -48,9 +48,8 @@ namespace olp {
 namespace client {
 
 size_t PendingUrlRequest::Append(NetworkAsyncCallback callback) {
-  // NOTE: You should not append anything if this request was cancelled
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto callback_id = callbacks_.size();
+  const auto callback_id = next_callback_id_++;
 
   OLP_SDK_LOG_DEBUG_F(kLogTag, "Append, callback_id=%zu, request_id=%" PRIu64,
                       callback_id, http_request_id_);
