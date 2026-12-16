@@ -238,7 +238,7 @@ void ExecuteSingleRequest(const std::shared_ptr<http::Network>& network,
   auto response_body = std::make_shared<std::stringstream>();
   auto headers = std::make_shared<http::Headers>();
 
-  auto make_request = [&](http::RequestId& id) {
+  auto make_request = [&]() {
     auto send_outcome = network->Send(
         request, response_body,
         [=](const http::NetworkResponse& response) {
@@ -258,19 +258,24 @@ void ExecuteSingleRequest(const std::shared_ptr<http::Network>& network,
         });
 
     if (!send_outcome.IsSuccessful()) {
+      // The callback runs synchronously and must not see a stale request id
+      pending_request->SetRequestId(PendingUrlRequest::kInvalidRequestId);
       callback(PendingUrlRequest::kInvalidRequestId,
                ToHttpResponse(send_outcome));
       return CancellationToken();
     }
 
-    id = send_outcome.GetRequestId();
-    return CancellationToken([=] { network->Cancel(id); });
+    const auto request_id = send_outcome.GetRequestId();
+    pending_request->SetRequestId(request_id);
+    return CancellationToken([=] { network->Cancel(request_id); });
   };
 
   auto cancelled_func = [&]() {
     OLP_SDK_LOG_DEBUG_F(kLogTag,
                         "ExecuteSingleRequest - already cancelled, url='%s'",
                         request.GetUrl().c_str());
+    // Callback below reports no request id, so the stored id must match it
+    pending_request->SetRequestId(PendingUrlRequest::kInvalidRequestId);
     callback(PendingUrlRequest::kInvalidRequestId,
              ToHttpResponse(kCancelledErrorResponse));
   };
