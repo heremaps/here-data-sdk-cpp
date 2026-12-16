@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2024 HERE Europe B.V.
+ * Copyright (C) 2020-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -725,6 +725,50 @@ TEST(PendingUrlRequestsTest, CancelCallback) {
 
     // Trigger and wait for response
     std::async(std::launch::async, response_call, request_id, url1).get();
+  }
+
+  {
+    SCOPED_TRACE("Append after cancelling a callback");
+
+    auto request_ptr = pending_requests[url1];
+    ASSERT_TRUE(request_ptr);
+
+    int first_callback_status = -1;
+    int second_callback_status = -1;
+    int third_callback_status = -1;
+
+    const auto first_callback_id =
+        request_ptr->Append([&](client::HttpResponse response) {
+          first_callback_status = response.GetStatus();
+        });
+    const auto second_callback_id =
+        request_ptr->Append([&](client::HttpResponse response) {
+          second_callback_status = response.GetStatus();
+        });
+
+    ASSERT_TRUE(request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
+      id = ++request_id;
+      return client::CancellationToken();
+    }));
+
+    ASSERT_TRUE(pending_requests.Cancel(url1, first_callback_id));
+
+    const auto third_callback_id =
+        request_ptr->Append([&](client::HttpResponse response) {
+          third_callback_status = response.GetStatus();
+        });
+
+    EXPECT_NE(second_callback_id, third_callback_id);
+    EXPECT_TRUE(pending_requests.Cancel(url1, third_callback_id));
+
+    pending_requests.OnRequestCompleted(
+        request_id, url1,
+        GetHttpResponse(http::HttpStatusCode::OK, kGoodResponse));
+
+    EXPECT_EQ(first_callback_status, kCancelledStatus);
+    EXPECT_EQ(second_callback_status,
+              static_cast<int>(http::HttpStatusCode::OK));
+    EXPECT_EQ(third_callback_status, kCancelledStatus);
   }
 }
 
