@@ -52,7 +52,8 @@ size_t PendingUrlRequest::Append(NetworkAsyncCallback callback) {
   const auto callback_id = next_callback_id_++;
 
   OLP_SDK_LOG_DEBUG_F(kLogTag, "Append, callback_id=%zu, request_id=%" PRIu64,
-                      callback_id, http_request_id_);
+                      callback_id,
+                      http_request_id_.load(std::memory_order_relaxed));
 
   callbacks_.emplace(callback_id, std::move(callback));
   return callback_id;
@@ -61,16 +62,15 @@ size_t PendingUrlRequest::Append(NetworkAsyncCallback callback) {
 bool PendingUrlRequest::ExecuteOrCancelled(const ExecuteFuncType& func,
                                            const CancelFuncType& cancel_func) {
   // We should be able to call this multiple times in case of an retry event
-  return context_.ExecuteOrCancelled(
-      [&]() -> client::CancellationToken { return func(http_request_id_); },
-      cancel_func);
+  return context_.ExecuteOrCancelled(func, cancel_func);
 }
 
 bool PendingUrlRequest::Cancel(size_t callback_id) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   OLP_SDK_LOG_DEBUG_F(kLogTag, "Cancel, callback_id=%zu, request_id=%" PRIu64,
-                      callback_id, http_request_id_);
+                      callback_id,
+                      http_request_id_.load(std::memory_order_relaxed));
 
   auto it = callbacks_.find(callback_id);
   if (it == callbacks_.end()) {
@@ -78,7 +78,7 @@ bool PendingUrlRequest::Cancel(size_t callback_id) {
     OLP_SDK_LOG_WARNING_F(
         kLogTag,
         "Cancel, unknown callback, callback_id=%zu, request_id=%" PRIu64,
-        callback_id, http_request_id_);
+        callback_id, http_request_id_.load(std::memory_order_relaxed));
     return false;
   }
 
@@ -91,7 +91,7 @@ bool PendingUrlRequest::Cancel(size_t callback_id) {
   if (callbacks_.empty()) {
     OLP_SDK_LOG_DEBUG_F(
         kLogTag, "Cancel, cancelling Network request, request_id=%" PRIu64,
-        http_request_id_);
+        http_request_id_.load(std::memory_order_relaxed));
     CancelOperation();
   }
 
@@ -107,13 +107,10 @@ void PendingUrlRequest::OnRequestCompleted(HttpResponse response) {
     std::lock_guard<std::mutex> lock(mutex_);
     callbacks = std::move(callbacks_);
     cancelled_callbacks = std::move(cancelled_callbacks_);
-    request_id = http_request_id_;
-
-    // In case the response happens to be one of the retryable HTTP errors
-    // then we should reset the Network RequestId here so that in case there is
-    // a new request to be triggered but it was cancelled by the user in the
-    // meantime, so that ExecuteOrCancelled() will work properly.
-    http_request_id_ = kInvalidRequestId;
+    // Atomically capture and clear the completed request ID so a later
+    // ExecuteOrCancelled does not observe the ID from this attempt.
+    request_id =
+        http_request_id_.exchange(kInvalidRequestId, std::memory_order_relaxed);
   }
 
   OLP_SDK_LOG_DEBUG_F(

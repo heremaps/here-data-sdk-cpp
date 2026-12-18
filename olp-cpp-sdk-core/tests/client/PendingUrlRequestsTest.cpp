@@ -46,6 +46,8 @@ static const std::string kBadResponse = "Cancelled";
 constexpr int kCancelledStatus =
     static_cast<int>(http::ErrorCode::CANCELLED_ERROR);
 constexpr http::RequestId kRequestId = 1234u;
+constexpr http::RequestId kInvalidRequestId =
+    client::PendingUrlRequest::kInvalidRequestId;
 constexpr auto kSleepFor = std::chrono::seconds(1);
 constexpr auto kWaitFor = std::chrono::seconds(5);
 constexpr uint64_t kBytesDownloaded = 568234u;
@@ -256,19 +258,20 @@ TEST(PendingUrlRequestsTest, IsCancelled) {
 
     std::future<void> future1, future2;
 
-    request_valid->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = kRequestId;
-      future1 = std::async(std::launch::async, complete_call, id, url1);
+    request_valid->ExecuteOrCancelled([&]() {
+      request_valid->SetRequestId(kRequestId);
+      future1 = std::async(std::launch::async, complete_call, kRequestId, url1);
       return client::CancellationToken([] {
         // Should not be called
         EXPECT_TRUE(false) << "Cancellation called on not cancelled request";
       });
     });
 
-    request_cancelled->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = kRequestId + 1;
+    request_cancelled->ExecuteOrCancelled([&]() {
+      request_cancelled->SetRequestId(kRequestId + 1);
       return client::CancellationToken([&] {
-        future2 = std::async(std::launch::async, complete_call, id, url2);
+        future2 =
+            std::async(std::launch::async, complete_call, kRequestId + 1, url2);
       });
     });
 
@@ -298,17 +301,19 @@ TEST(PendingUrlRequestsTest, IsCancelled) {
 
     std::future<void> future1, future2;
 
-    request1->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = kRequestId;
+    request1->ExecuteOrCancelled([&]() {
+      request1->SetRequestId(kRequestId);
       return client::CancellationToken([&] {
-        future1 = std::async(std::launch::async, complete_call, id, url1);
+        future1 =
+            std::async(std::launch::async, complete_call, kRequestId, url1);
       });
     });
 
-    request2->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = kRequestId + 1;
+    request2->ExecuteOrCancelled([&]() {
+      request2->SetRequestId(kRequestId + 1);
       return client::CancellationToken([&] {
-        future2 = std::async(std::launch::async, complete_call, id, url2);
+        future2 =
+            std::async(std::launch::async, complete_call, kRequestId + 1, url2);
       });
     });
 
@@ -346,17 +351,18 @@ TEST(PendingUrlRequestsTest, CancelAllAndWait) {
   const http::RequestId request_id = 1234;
   std::future<void> future1, future2;
 
-  request1->ExecuteOrCancelled([&](http::RequestId& id) {
-    id = request_id;
+  request1->ExecuteOrCancelled([&]() {
+    request1->SetRequestId(request_id);
     return client::CancellationToken([&] {
-      future1 = std::async(std::launch::async, cancel_call, id, url1);
+      future1 = std::async(std::launch::async, cancel_call, request_id, url1);
     });
   });
 
-  request2->ExecuteOrCancelled([&](http::RequestId& id) {
-    id = request_id + 1;
+  request2->ExecuteOrCancelled([&]() {
+    request2->SetRequestId(request_id + 1);
     return client::CancellationToken([&] {
-      future2 = std::async(std::launch::async, cancel_call, id, url2);
+      future2 =
+          std::async(std::launch::async, cancel_call, request_id + 1, url2);
     });
   });
 
@@ -391,10 +397,10 @@ TEST(PendingUrlRequestsTest, ExecuteOrCancelled) {
 
   // Set request Id
   request_ptr->ExecuteOrCancelled(
-      [&](http::RequestId& id) {
+      [&]() {
         return client::CancellationToken([&] {
           is_cancelled = true;
-          id = kRequestId;
+          request_ptr->SetRequestId(kRequestId);
           future = std::async(
               std::launch::async,
               [&](http::RequestId request_id, const std::string& url) {
@@ -405,7 +411,7 @@ TEST(PendingUrlRequestsTest, ExecuteOrCancelled) {
                         http::HttpStatusCode::OK, kGoodResponse,
                         {{"header1", "value1"}, {"header2", "value2"}}));
               },
-              id, url);
+              kRequestId, url);
         });
       },
       [] { EXPECT_TRUE(false) << "Cancel function should not be called!"; });
@@ -414,7 +420,7 @@ TEST(PendingUrlRequestsTest, ExecuteOrCancelled) {
   request_ptr->CancelOperation();
 
   request_ptr->ExecuteOrCancelled(
-      [](http::RequestId&) {
+      []() {
         EXPECT_TRUE(false) << "Execute function should not be called!";
         return client::CancellationToken();
       },
@@ -424,6 +430,85 @@ TEST(PendingUrlRequestsTest, ExecuteOrCancelled) {
   EXPECT_TRUE(cancel_func_called);
 
   ASSERT_EQ(future.wait_for(kWaitFor), std::future_status::ready);
+}
+
+TEST(PendingUrlRequestsTest,
+     OnRequestCompletedResetsRequestIdAfterCancellation) {
+  client::PendingUrlRequests pending_requests;
+  const std::string url = "url";
+  auto request_ptr = pending_requests[url];
+  ASSERT_TRUE(request_ptr);
+
+  bool response_received = false;
+  const auto callback_id = request_ptr->Append([&](HttpResponse response) {
+    response_received = true;
+    EXPECT_EQ(response.GetStatus(), kCancelledStatus);
+  });
+
+  request_ptr->SetRequestId(kRequestId);
+  ASSERT_EQ(request_ptr->GetRequestId(), kRequestId);
+
+  EXPECT_TRUE(pending_requests.Cancel(url, callback_id));
+  EXPECT_EQ(request_ptr->GetRequestId(), kRequestId);
+
+  pending_requests.OnRequestCompleted(
+      kRequestId, url,
+      GetHttpResponse(http::HttpStatusCode::OK, kGoodResponse, {}));
+
+  EXPECT_TRUE(response_received);
+  EXPECT_EQ(request_ptr->GetRequestId(), kInvalidRequestId);
+  EXPECT_EQ(pending_requests.Size(), 0u);
+  EXPECT_TRUE(request_ptr->CancelAndWait(std::chrono::milliseconds(10)));
+
+  // Clean up if the completion was dropped, so teardown does not wait.
+  pending_requests.OnRequestCompleted(
+      kRequestId, url,
+      GetHttpResponse(http::HttpStatusCode::OK, kGoodResponse, {}));
+}
+
+TEST(PendingUrlRequestsTest, SetRequestIdDuringCancelDoesNotDeadlock) {
+  // ExecuteOrCancelled() runs the execute function while holding the
+  // CancellationContext lock, and Cancel() holds the PendingUrlRequest lock
+  // while cancelling that context. Setting the request id inside the execute
+  // function must not wait on the PendingUrlRequest lock.
+
+  constexpr auto kCancelLockAcquisitionDelay = std::chrono::milliseconds(200);
+
+  auto request = std::make_shared<client::PendingUrlRequest>();
+  const auto callback_id = request->Append([](client::HttpResponse) {});
+
+  auto execute_started = std::make_shared<std::promise<void>>();
+  auto execute_done = std::make_shared<std::promise<void>>();
+  auto cancel_done = std::make_shared<std::promise<bool>>();
+  auto execute_started_future = execute_started->get_future();
+  auto execute_done_future = execute_done->get_future();
+  auto cancel_done_future = cancel_done->get_future();
+
+  std::thread([=] {
+    request->ExecuteOrCancelled([=]() {
+      execute_started->set_value();
+      // Give Cancel() time to take the request lock and block on the context.
+      std::this_thread::sleep_for(kCancelLockAcquisitionDelay);
+      request->SetRequestId(kRequestId);
+      return client::CancellationToken();
+    });
+    execute_done->set_value();
+  })
+      .detach();
+
+  auto started_future =
+      std::make_shared<std::future<void>>(std::move(execute_started_future));
+  std::thread([=] {
+    started_future->wait();
+    cancel_done->set_value(request->Cancel(callback_id));
+  })
+      .detach();
+
+  ASSERT_EQ(execute_done_future.wait_for(kWaitFor), std::future_status::ready)
+      << "ExecuteOrCancelled() deadlocked with Cancel()";
+  ASSERT_EQ(cancel_done_future.wait_for(kWaitFor), std::future_status::ready)
+      << "Cancel() deadlocked with ExecuteOrCancelled()";
+  EXPECT_TRUE(cancel_done_future.get());
 }
 
 TEST(PendingUrlRequestsTest, SameUrlAfterCancel) {
@@ -451,8 +536,8 @@ TEST(PendingUrlRequestsTest, SameUrlAfterCancel) {
 
   auto cancel_id = request_ptr->Append(check_cancelled);
 
-  request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-    id = kRequestId;
+  request_ptr->ExecuteOrCancelled([&]() {
+    request_ptr->SetRequestId(kRequestId);
     return client::CancellationToken([&] {
       future_cancelled =
           std::async(std::launch::async,
@@ -464,7 +549,7 @@ TEST(PendingUrlRequestsTest, SameUrlAfterCancel) {
                                http::HttpStatusCode::OK, kGoodResponse,
                                {{"header1", "value1"}, {"header2", "value2"}}));
                      },
-                     id, url);
+                     kRequestId, url);
     });
   });
 
@@ -481,8 +566,8 @@ TEST(PendingUrlRequestsTest, SameUrlAfterCancel) {
 
   new_request_ptr->Append(check_not_cancelled);
 
-  new_request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-    id = kRequestId + 1;
+  new_request_ptr->ExecuteOrCancelled([&]() {
+    new_request_ptr->SetRequestId(kRequestId + 1);
     future_valid = std::async(
         std::launch::async,
         [&](http::RequestId request_id, const std::string& url) {
@@ -492,7 +577,7 @@ TEST(PendingUrlRequestsTest, SameUrlAfterCancel) {
               GetHttpResponse(http::HttpStatusCode::OK, kGoodResponse,
                               {{"header1", "value1"}, {"header2", "value2"}}));
         },
-        id, url);
+        kRequestId + 1, url);
 
     return client::CancellationToken();
   });
@@ -522,8 +607,8 @@ TEST(PendingUrlRequestsTest, CallbackCalled) {
     // Set request Id
     const http::RequestId request_id = 1234;
     request_ptr->ExecuteOrCancelled(
-        [&](http::RequestId& id) {
-          id = request_id;
+        [&]() {
+          request_ptr->SetRequestId(request_id);
           return client::CancellationToken();
         },
         [] { EXPECT_TRUE(false) << "Cancel function should not be called!"; });
@@ -567,8 +652,8 @@ TEST(PendingUrlRequestsTest, CallbackCalled) {
     // Set request Id
     const http::RequestId request_id = 1234;
     request_ptr->ExecuteOrCancelled(
-        [&](http::RequestId& id) {
-          id = request_id;
+        [&]() {
+          request_ptr->SetRequestId(request_id);
           return client::CancellationToken();
         },
         [] { EXPECT_TRUE(false) << "Cancel function should not be called!"; });
@@ -614,8 +699,8 @@ TEST(PendingUrlRequestsTest, CallbackCalled) {
     // Set request Id
     const http::RequestId request_id = 1234;
     request_ptr->ExecuteOrCancelled(
-        [&](http::RequestId& id) {
-          id = request_id;
+        [&]() {
+          request_ptr->SetRequestId(request_id);
           return client::CancellationToken();
         },
         [] { EXPECT_TRUE(false) << "Cancel function should not be called!"; });
@@ -664,8 +749,8 @@ TEST(PendingUrlRequestsTest, CancelCallback) {
       ASSERT_EQ(response.GetStatus(), kCancelledStatus);
     });
 
-    request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = ++request_id;
+    request_ptr->ExecuteOrCancelled([&]() {
+      request_ptr->SetRequestId(++request_id);
       return client::CancellationToken();
     });
 
@@ -686,8 +771,8 @@ TEST(PendingUrlRequestsTest, CancelCallback) {
       ASSERT_NE(response.GetStatus(), kCancelledStatus);
     });
 
-    request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = ++request_id;
+    request_ptr->ExecuteOrCancelled([&]() {
+      request_ptr->SetRequestId(++request_id);
       return client::CancellationToken();
     });
 
@@ -716,8 +801,8 @@ TEST(PendingUrlRequestsTest, CancelCallback) {
       ASSERT_NE(response.GetStatus(), kCancelledStatus);
     });
 
-    request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = ++request_id;
+    request_ptr->ExecuteOrCancelled([&]() {
+      request_ptr->SetRequestId(++request_id);
       return client::CancellationToken();
     });
 
@@ -746,8 +831,8 @@ TEST(PendingUrlRequestsTest, CancelCallback) {
           second_callback_status = response.GetStatus();
         });
 
-    ASSERT_TRUE(request_ptr->ExecuteOrCancelled([&](http::RequestId& id) {
-      id = ++request_id;
+    ASSERT_TRUE(request_ptr->ExecuteOrCancelled([&]() {
+      request_ptr->SetRequestId(++request_id);
       return client::CancellationToken();
     }));
 

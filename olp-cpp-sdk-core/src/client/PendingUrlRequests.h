@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -40,7 +41,7 @@ namespace client {
 class PendingUrlRequest {
  public:
   /// Alias for the CancellationContext execute function.
-  using ExecuteFuncType = std::function<CancellationToken(http::RequestId& id)>;
+  using ExecuteFuncType = std::function<CancellationToken()>;
   /// Alias for the CancellationContext cancel function.
   using CancelFuncType = client::CancellationContext::CancelFuncType;
 
@@ -63,8 +64,12 @@ class PendingUrlRequest {
 
   /// Get the Network request Id associated with this request.
   http::RequestId GetRequestId() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return http_request_id_;
+    return http_request_id_.load(std::memory_order_relaxed);
+  }
+
+  /// Set the Network request Id associated with this request.
+  void SetRequestId(http::RequestId request_id) {
+    http_request_id_.store(request_id, std::memory_order_relaxed);
   }
 
   /// Cancels the ongoing Network request. Do not block for long!
@@ -95,7 +100,7 @@ class PendingUrlRequest {
   mutable std::mutex mutex_;
   /// The id of the Network request to identify the correct response to the
   /// correct request.
-  http::RequestId http_request_id_{kInvalidRequestId};
+  std::atomic<http::RequestId> http_request_id_{kInvalidRequestId};
   /// Notifies once this request has been completed. Will be used by
   /// CancelAndWait().
   Condition condition_;

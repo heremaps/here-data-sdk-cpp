@@ -2292,6 +2292,158 @@ TEST_P(OlpClientTest, UrlWithoutProtocol) {
   }
 }
 
+class OlpClientRetryTest : public ::testing::Test {
+ public:
+  void SetUp() override {
+    network_ = std::make_shared<testing::StrictMock<NetworkMock>>();
+    settings_.network_request_handler = network_;
+    settings_.retry_settings.max_attempts = 5;
+    settings_.retry_settings.initial_backdown_period = 1000;
+    settings_.retry_settings.retry_condition =
+        [](const HttpResponse& response) {
+          return response.GetStatus() ==
+                 http::HttpStatusCode::SERVICE_UNAVAILABLE;
+        };
+    client_ = olp::client::OlpClient(settings_,
+                                     "https://api.platform.here.com/query/v1/"
+                                     "catalogs/hrn:here:data:::dummy");
+  }
+
+  olp::client::OlpClientSettings settings_;
+  olp::client::OlpClient client_;
+  std::shared_ptr<testing::StrictMock<NetworkMock>> network_;
+  const std::string path_ = "/layers/xyz/versions/1/quadkeys/23618402/depths/4";
+};
+
+TEST_F(OlpClientRetryTest, RetryResendFailureCompletesCallback) {
+  constexpr http::RequestId kInitialRequestId = 5;
+  constexpr http::RequestId kFollowUpRequestId = kInitialRequestId + 1;
+  std::vector<std::future<void>> futures;
+
+  {
+    testing::InSequence sequence;
+
+    // 503 on the original request, triggers the retry
+    EXPECT_CALL(*network_, Send(_, _, _, _, _))
+        .WillOnce([&](olp::http::NetworkRequest /*request*/,
+                      olp::http::Network::Payload /*payload*/,
+                      olp::http::Network::Callback callback,
+                      olp::http::Network::HeaderCallback /*header_callback*/,
+                      olp::http::Network::DataCallback /*data_callback*/) {
+          futures.emplace_back(std::async(std::launch::async, [=]() {
+            std::this_thread::sleep_for(kCallbackSleepTime);
+            callback(olp::http::NetworkResponse()
+                         .WithStatus(http::HttpStatusCode::SERVICE_UNAVAILABLE)
+                         .WithRequestId(kInitialRequestId));
+          }));
+          return olp::http::SendOutcome(kInitialRequestId);
+        });
+
+    // Retry fails to be sent
+    EXPECT_CALL(*network_, Send(_, _, _, _, _))
+        .WillOnce([](olp::http::NetworkRequest /*request*/,
+                     olp::http::Network::Payload /*payload*/,
+                     olp::http::Network::Callback /*callback*/,
+                     olp::http::Network::HeaderCallback /*header_callback*/,
+                     olp::http::Network::DataCallback /*data_callback*/) {
+          return olp::http::SendOutcome(
+              http::ErrorCode::NETWORK_OVERLOAD_ERROR);
+        });
+
+    // Follow-up request to the same URL must reach the network
+    EXPECT_CALL(*network_, Send(_, _, _, _, _))
+        .WillOnce([&](olp::http::NetworkRequest /*request*/,
+                      olp::http::Network::Payload /*payload*/,
+                      olp::http::Network::Callback callback,
+                      olp::http::Network::HeaderCallback /*header_callback*/,
+                      olp::http::Network::DataCallback /*data_callback*/) {
+          futures.emplace_back(std::async(std::launch::async, [=]() {
+            std::this_thread::sleep_for(kCallbackSleepTime);
+            callback(olp::http::NetworkResponse()
+                         .WithStatus(http::HttpStatusCode::OK)
+                         .WithRequestId(kFollowUpRequestId));
+          }));
+          return olp::http::SendOutcome(kFollowUpRequestId);
+        });
+  }
+
+  auto promise = std::make_shared<std::promise<HttpResponse>>();
+  auto response_future = promise->get_future();
+  client_.CallApi(path_, "GET", {}, {}, {}, nullptr, "application/json",
+                  [promise](HttpResponse response) {
+                    promise->set_value(std::move(response));
+                  });
+
+  ASSERT_EQ(std::future_status::ready,
+            response_future.wait_for(kCallbackWaitTime));
+  EXPECT_EQ(static_cast<int>(http::ErrorCode::NETWORK_OVERLOAD_ERROR),
+            response_future.get().GetStatus());
+
+  auto follow_up_promise = std::make_shared<std::promise<HttpResponse>>();
+  auto follow_up_future = follow_up_promise->get_future();
+  client_.CallApi(path_, "GET", {}, {}, {}, nullptr, "application/json",
+                  [follow_up_promise](HttpResponse response) {
+                    follow_up_promise->set_value(std::move(response));
+                  });
+
+  ASSERT_EQ(std::future_status::ready,
+            follow_up_future.wait_for(kCallbackWaitTime));
+  EXPECT_EQ(static_cast<int>(http::HttpStatusCode::OK),
+            follow_up_future.get().GetStatus());
+
+  for (auto& future : futures) {
+    future.wait();
+  }
+}
+
+TEST_F(OlpClientRetryTest, RetryCancelledDuringBackdownCompletesCallback) {
+  constexpr http::RequestId kInitialRequestId = 5;
+
+  std::future<void> future;
+  auto response_delivering = std::make_shared<std::promise<void>>();
+  auto response_delivering_future = response_delivering->get_future();
+
+  EXPECT_CALL(*network_, Send(_, _, _, _, _))
+      .WillOnce([&](olp::http::NetworkRequest /*request*/,
+                    olp::http::Network::Payload /*payload*/,
+                    olp::http::Network::Callback callback,
+                    olp::http::Network::HeaderCallback /*header_callback*/,
+                    olp::http::Network::DataCallback /*data_callback*/) {
+        future = std::async(std::launch::async, [=]() {
+          std::this_thread::sleep_for(kCallbackSleepTime);
+          response_delivering->set_value();
+          // Retry callback sleeps for the backdown period after this
+          callback(olp::http::NetworkResponse()
+                       .WithStatus(http::HttpStatusCode::SERVICE_UNAVAILABLE)
+                       .WithRequestId(kInitialRequestId));
+        });
+        return olp::http::SendOutcome(kInitialRequestId);
+      });
+
+  EXPECT_CALL(*network_, Cancel(kInitialRequestId)).Times(testing::AtMost(1));
+
+  auto promise = std::make_shared<std::promise<HttpResponse>>();
+  auto response_future = promise->get_future();
+  auto cancellation_token =
+      client_.CallApi(path_, "GET", {}, {}, {}, nullptr, "application/json",
+                      [promise](HttpResponse response) {
+                        promise->set_value(std::move(response));
+                      });
+
+  ASSERT_EQ(std::future_status::ready,
+            response_delivering_future.wait_for(kCallbackWaitTime));
+  std::this_thread::sleep_for(kCallbackSleepTime);
+  cancellation_token.Cancel();
+
+  ASSERT_EQ(std::future_status::ready,
+            response_future.wait_for(kCallbackWaitTime));
+  EXPECT_EQ(static_cast<int>(http::ErrorCode::CANCELLED_ERROR),
+            response_future.get().GetStatus());
+
+  future.wait();
+  testing::Mock::VerifyAndClearExpectations(network_.get());
+}
+
 }  // namespace
 
 // ---- Delegate injection tests -----------------------------------------------
